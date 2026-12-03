@@ -15,6 +15,10 @@ class UnsupportedSyntaxError(InputError):
     """The student's XBSL cannot be safely interpreted by this adapter."""
 
 
+class RequiredBehaviorMismatch(InputError):
+    """A required submission contract is known to differ from the criterion."""
+
+
 class Loader(yaml.SafeLoader):
     pass
 

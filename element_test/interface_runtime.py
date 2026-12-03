@@ -613,6 +613,8 @@ def render_interface(plan, sandbox):
         code, actual = _observation(plan, index)
         if capture_write:
             actual = actual[:-1] + ', "exception": ОшибкаЗаписи' + str(index) + '}'
+        if form.get('modelsClose'):
+            actual = 'Контекст.ТестСнимокЗакрытия(' + actual + ')'
         invocation += code
         actual = '{"outcome": ТестИсход' + str(index) + ', "observation": ' + actual
         if plan.timers:

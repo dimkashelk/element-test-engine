@@ -2,7 +2,7 @@
 from hashlib import sha256
 import re
 from .indexer import IDENT, parse_module, method_local_bindings, method_binding_visible
-from .yaml_io import InvalidTestError, UnsupportedSyntaxError
+from .yaml_io import InvalidTestError, RequiredBehaviorMismatch, UnsupportedSyntaxError
 
 
 def tree_values(value, path=()):
@@ -142,6 +142,11 @@ def bind_form_call(plan, symbol, node, call):
         raise UnsupportedSyntaxError('API пассивного аргумента команды недоступен: ' + call.receiver + '.' + call.name)
     if call.receiver in {None, 'этот'} and any(s.identity.declaration == call.name and s.owner['sourceFile'] == symbol.owner['sourceFile'] for s in plan.symbols):
         return None
+    if (call.name == 'Выполнить' and call.receiver in {'Закрыть', 'этот.Закрыть'}
+            and 'Закрыть' not in fields and form['objectType']
+            and (call.receiver == 'этот.Закрыть' or not method_binding_visible(bindings, 'Закрыть', call.receiver_start))):
+        from .form_effects import bind_close
+        return bind_close(plan, symbol, node, call, form)
     if call.name in {'Записать', 'Открыть'}:
         from .form_effects import bind_effect
         effect = bind_effect(plan, symbol, node, call, path, bindings)
@@ -237,7 +242,12 @@ def generate_form_types(plan, c, *, form=None):
         form['recordOwner'] = owners[0]
         object_fields = [{'Имя': 'Запись', 'Тип': record_type}]
     form_type = alias + '.Экземпляр'
-    add_structure(c, form_type, object_fields + form['fields'] + [{'Имя':'Компоненты','Тип':components}])
+    fields = object_fields + form['fields'] + [{'Имя':'Компоненты','Тип':components}]
+    if form.get('modelsClose'):
+        if any(f['Имя'] == 'ТестФормаЗакрыта' for f in fields):
+            raise UnsupportedSyntaxError('Конфликт технического поля закрытия формы')
+        fields.append({'Имя': 'ТестФормаЗакрыта', 'Тип': 'Булево'})
+    add_structure(c, form_type, fields)
     form['canonical'] = form_type
     if form is plan.form:
         c.literal(plan.check['context'], form_type)  # Validate before writing artifacts.
@@ -261,6 +271,8 @@ def generate_form_types(plan, c, *, form=None):
                 if bound is not None:
                     # A call method is validated in bind_form_call/registry, not a field.
                     if parent and parent.kind == 'call' and parent.children[0] is n:
+                        if form.get('modelsClose') and bound == ['Закрыть', 'Выполнить']:
+                            return
                         bound = bound[:-1]
                     validate_path(c, form_type, bound)
             for child in n.children:
@@ -271,7 +283,16 @@ def generate_form_types(plan, c, *, form=None):
         if not isinstance(observe,list) or not observe or any(not isinstance(p,str) for p in observe) or len(set(observe))!=len(observe):
             raise InvalidTestError('observe формы требует непустой список уникальных путей')
         for path in observe:
-            validate_path(c, form_type, path.split('.'), teacher=True)
+            parts = path.split('.')
+            if form is plan.form and plan.check.get('_requiredTarget'):
+                if parts[0] not in {f['Имя'] for f in c.fields[form_type]}:
+                    raise RequiredBehaviorMismatch(f'Не найдено свойство формы «{parts[0]}», требуемое критерием.')
+                if len(parts) > 1 and parts[0] == 'Компоненты' and parts[1] not in form['components']:
+                    method = plan.entry.identity.declaration
+                    raise RequiredBehaviorMismatch(f'Не найдена функция «{method}», удовлетворяющая критерию. '
+                                                   f'В форме отсутствует компонент «{parts[1]}», '
+                                                   f'в котором проверяется результат.')
+            validate_path(c, form_type, parts, teacher=True)
     if form is not plan.form:
         return
     form['argumentBindings'] = []

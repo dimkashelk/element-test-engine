@@ -171,8 +171,10 @@ def run_test(source, assignment_source, output, *, integration=False, student_id
                         target = check['target']
                         if (target.get('namespace', ''), target.get('module'), target.get('method')) not in known_methods:
                             check['execution'] = {'status': 'FAIL', 'reasonCode': 'result_mismatch',
-                                                  'message': 'Не найден требуемый метод'}
+                                                  'message': f'Не найдена функция «{target.get("method")}» '
+                                                             f'в модуле «{target.get("module")}»'}
                             continue
+                        check['_requiredTarget'] = True
                     if 'integration' in check:
                         if 'library' in check:
                             check["execution"] = {"status": "UNSUPPORTED", "reasonCode": "unsupported_contract",

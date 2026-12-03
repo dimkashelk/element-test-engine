@@ -245,6 +245,30 @@ class FormEffectDockerTest(unittest.TestCase):
             self.assertFalse(value['result']['lifecycle']);self.assertEqual(value['storage'][0]['id'],ref)
             write_json(OUT/'new-identity.json',actual)
 
+    def test_close_command_is_observed_only_when_executed(self):
+        with open_project(ARCHIVE) as original, TemporaryDirectory() as directory:
+            root = Path(directory) / 'source'
+            shutil.copytree(original, root)
+            form = root / 'CRM/СделкаФормаОбъекта.xbsl'
+            source = form.read_text()
+            form.write_text(source.replace('    Записать()\n', '''    Записать()
+    если Объект.Архивный
+        этот.Закрыть.Выполнить()
+    ;
+''', 1))
+            unexpected = archive_check('CRM', 'Сделка', False, False, '42')
+            expected = deepcopy(unexpected)
+            expected['id'] += '_expects_close'
+            expected['expected']['result']['closed'] = True
+            stays_open = archive_check('CRM', 'Сделка', True, False, '42')
+
+            result = assess(root, [unexpected, expected, stays_open], Path(directory) / 'report')
+
+            self.assertEqual(['FAIL', 'PASS', 'PASS'], [c['status'] for c in result['checks']], result)
+            self.assertTrue(result['checks'][0]['actual']['result']['closed'])
+            self.assertNotIn('closed', result['checks'][2]['actual']['result'])
+            self.assertIn('form:close', [call['symbol'] for call in expected['execution']['trace']])
+
     def test_source_mutations_independently_fail_full_result_in_sbsl(self):
         scenarios=[]
         for name,ns in [('Сделка','CRM'),('Заказ','Продажи')]:

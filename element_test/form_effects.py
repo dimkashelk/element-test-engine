@@ -79,6 +79,20 @@ def lifecycle_roots(root, model, cfg):
     return roots
 
 
+def bind_close(plan, symbol, node, call, form):
+    from .execution_plan import CapabilityBinding
+    ast = next(n for n in node.expression_tree.walk() if n.kind == 'call' and n.start == call.receiver_start)
+    if form is not plan.form or 'formEffects' not in plan.check or len(ast.children) != 1:
+        raise UnsupportedSyntaxError('Вызов Закрыть.Выполнить() требует контекста эффектов текущей формы и ноль аргументов')
+    form['modelsClose'] = True
+    path = symbol.owner['sourceFile']
+    plan.source_transforms.setdefault((path, node.name), []).append(
+        (ast.start, ast.end, 'ТестЗакрытьФорму()'))
+    return CapabilityBinding('form-close', 'Закрыть', form['objectType'], 'form-session-lifecycle',
+                             'Mark the current form closed without writing its object',
+                             path, symbol.start + ast.start, symbol.start + ast.end)
+
+
 def bind_effect(plan, symbol, node, call, path, bindings):
     if call.name not in {'Записать','Открыть'}:
         return None
@@ -152,6 +166,21 @@ def generate_effects(plan,c):
     from .form_context import generate_form_types,validate_path,form_observation
     if 'formEffects' not in plan.check or plan.form.get('recordType'):
         return
+    if plan.form.get('modelsClose'):
+        form_type = plan.form['canonical']
+        c.attach_method(form_type, '''метод ТестЗакрытьФорму()
+    ТестФормаЗакрыта = Истина
+    Консоль.Записать("ELEMENT_TRACE " + СериализацияJson.ЗаписатьОбъект({"symbol": "form:close", "event": "enter", "value": Неопределено}))
+;
+''', [])
+        c.attach_method(form_type, '''метод ТестСнимокЗакрытия(Снимок: Соответствие<Строка, Объект?>): Соответствие<Строка, Объект?>
+    // Preserve the existing snapshot shape while the form is open.
+    если ТестФормаЗакрыта
+        Снимок.Вставить("closed", Истина)
+    ;
+    возврат Снимок
+;
+''', [])
     if plan.form['objectType']:
         obj=plan.form['objectCanonical']
         owners=c.resolve(obj.removesuffix('.Объект'))

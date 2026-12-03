@@ -10,10 +10,13 @@ import re
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import yaml
 
 from element_test.model import analyze
 from element_test.runtime import prepare_script, run_pure, execute_engine
-from element_test.bridge import write_json
+from element_test.bridge import run_test, write_json
 from element_test.yaml_io import InputError
 
 REPO=Path(__file__).resolve().parents[1]
@@ -104,6 +107,46 @@ class ProgrammingContractTest(unittest.TestCase):
             evidence=json.loads((output/'runtime-evidence.json').read_text())
             self.assertEqual('FAIL',evidence[0]['execution']['status'])
             self.assertEqual('required_method_missing',evidence[0]['execution']['reasonCode'])
+
+    def test_required_target_mismatches_are_graded_with_diagnostics(self):
+        messages = {
+            'P02.toggle.Сделка.0': 'Неверное поведение',
+            'P05.company': 'Ожидаемая сигнатура',
+            'P08.people.empty': 'Не найдена функция',
+            'P09.target.empty': 'Не найдено свойство формы',
+        }
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            root = work / 'source'
+            shutil.copytree(REFERENCE, root)
+            replacements = {
+                'CRM/СделкаФормаОбъекта.xbsl': [('    если РедактированиеДанных', '    Записать()\n    если РедактированиеДанных'),
+                                               ('НадписьКоличествоУчастников', 'НоваяНадпись')],
+                'CRM/СделкаФормаОбъекта.yaml': [('НадписьКоличествоУчастников', 'НоваяНадпись')],
+                'Товары/ОтгрузкаФормаОбъекта.xbsl': [('ТекстИтоговЧасти', 'НовоеСвойство')],
+                'Товары/ОтгрузкаФормаОбъекта.yaml': [('ТекстИтоговЧасти', 'НовоеСвойство')],
+                'Администрирование/ФормаПриветствие.xbsl': [
+                    ('метод СформироватьТекстОрганизации(Данные: Соответствие<Строка, Строка>)',
+                     'метод СформироватьТекстОрганизации()')],
+            }
+            for file, changes in replacements.items():
+                path = root / file
+                source = path.read_text()
+                for before, after in changes:
+                    self.assertIn(before, source)
+                    source = source.replace(before, after)
+                path.write_text(source)
+            checks = [check for check in CHECK.cases() if check['id'] in messages]
+            self.assertEqual(len(messages), len(checks))
+            assignment = work / 'assignment.yaml'
+            assignment.write_text(yaml.safe_dump({'name': 'Контракты сценариев', 'checks': checks,
+                                                  'executionOptions': {'missingMethodFails': True}}, allow_unicode=True))
+            with patch('element_test.runtime.shutil.which', return_value='docker'):
+                result, _ = run_test(root, assignment, work / 'report')
+            self.assertEqual((0, 4, 0), (result['score'], result['maxScore'], result['unavailablePoints']))
+            for check in result['checks']:
+                self.assertEqual('FAIL', check['status'], check)
+                self.assertIn(messages[check['id']], check['message'])
 
     def test_overload_adapter_changes_only_identifiers_and_keeps_original(self):
         source='''метод Text(): Строка

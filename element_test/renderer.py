@@ -360,6 +360,8 @@ def render_plan(plan, sandbox):
             actual = '{"result": ' + actual + ', "constants": ' + constants_observation(plan) + '}'
         if 'formEffects' in check and plan.form.get('objectType'):
             actual = '{"result": ' + actual + ', "openings": ТестЗапросыФорм.Читать(), "lifecycle": Контекст.Объект.ЭтоНовый(), "storage": ТестСессия.Аудит()}'
+            if plan.form.get('modelsClose'):
+                actual = 'Контекст.ТестСнимокЗакрытия(' + actual + ')'
         if storage and storage.config.get('transaction', False):
             fact = 'Факты' + index
             invocation = ('    пер ' + fact + ': Объект? = Неопределено\n    ТестСессия.Начать()\n    попытка\n'

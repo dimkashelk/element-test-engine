@@ -11,7 +11,7 @@ import re
 from .indexer import mask_noncode, call_code, parse_module, method_call_expressions, method_local_callable_bindings
 from .model import select_check_project
 from .resolution import combined_library_symbols
-from .yaml_io import InputError, InvalidTestError, UnsupportedSyntaxError
+from .yaml_io import InputError, InvalidTestError, RequiredBehaviorMismatch, UnsupportedSyntaxError
 
 
 @dataclass(frozen=True)
@@ -184,6 +184,21 @@ class ExecutionPlan:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n"
 
 
+def validate_arity(check, args, method, types, *, sequence=False):
+    if isinstance(args, list) and len(args) == len(types):
+        return
+    if not check.get('_requiredTarget') or not isinstance(args, list):
+        context = ' sequence' if sequence else ''
+        raise InvalidTestError(f'Количество аргументов{context} не совпадает с сигнатурой')
+    declaration = parse_module(method)[0][0]
+    parameters = ', '.join(declaration.parameters(method))
+    result = declaration.return_type(method)
+    signature = f'{declaration.name}({parameters})' + (f': {result}' if result else '')
+    raise RequiredBehaviorMismatch(f'Ожидаемая сигнатура «{declaration.name}» '
+                                   f'предполагает другое число параметров ({len(args)}). '
+                                   f'В проекте объявлено «{signature}».')
+
+
 def plan_execution(root, source_model, check):
     if 'generative' in check:
         from .generative import planning_check
@@ -243,11 +258,13 @@ def plan_execution(root, source_model, check):
             open_effect = (form_call.name == 'Открыть' and any(
                 e['name'] == receiver and e['elementType'] == 'КомпонентИнтерфейса' for e in selected['elements']))
             if write_effect or open_effect:
+                if check.get('_requiredTarget'):
+                    raise RequiredBehaviorMismatch(f'Неверное поведение «{target["method"]}». '
+                                                   f'Критерий не допускает вызов «{form_call.name}».')
                 raise UnsupportedSyntaxError('Эффект формы ' + form_call.name + ' вне контракта №34')
     if "context" not in check and re.search(r"\bэтот\b", call_code(method)):
         raise InvalidTestError("Для объектного метода требуется context с начальными полями")
-    if not isinstance(check.get("args", []), list) or len(check.get("args", [])) != len(types):
-        raise InvalidTestError("Количество аргументов не совпадает с сигнатурой")
+    validate_arity(check, check.get('args', []), method, types)
     runtime_model = combined_library_symbols(root, selected, source_model)
     reachable, aliases, rewrites, dependencies = project_method_closure(root, runtime_model, module, target["method"])
     sequence = check.get('sequence')
@@ -264,8 +281,7 @@ def plan_execution(root, source_model, check):
             if not isinstance(step, dict) or set(step) != {'method', 'args'} or not isinstance(step['args'], list):
                 raise InvalidTestError('sequence вызов требует method и args')
             step_method, step_types = extract_method(original, step['method'], allow_void=True)
-            if len(step['args']) != len(step_types):
-                raise InvalidTestError('Количество аргументов sequence не совпадает с сигнатурой')
+            validate_arity(check, step['args'], step_method, step_types, sequence=True)
             more, step_aliases, step_rewrites, step_deps = project_method_closure(root, runtime_model, module, step['method'])
             aliases.update(step_aliases)
             rewrites.update(step_rewrites)

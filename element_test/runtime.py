@@ -20,7 +20,7 @@ from .model import select_check_project
 from .generated_types import ProjectTypes
 from .local_structures import scalar_structures
 from .platform_mocks import PlatformMocks
-from .yaml_io import InputError, InvalidTestError, UnsupportedSyntaxError
+from .yaml_io import InputError, InvalidTestError, RequiredBehaviorMismatch, UnsupportedSyntaxError
 from .call_types import infer_receiver_type, known_receiver_type, receiver_object_modules
 
 REPO = Path(__file__).resolve().parent.parent
@@ -594,6 +594,8 @@ def run_pure(root, model, check, temporary, *, plan_sink=None, exact_numbers=Fal
         if 'timers' in check:
             evidence['timers'] = decoded.get('timers')
         return evidence
+    except RequiredBehaviorMismatch as exc:
+        return status('FAIL', str(exc), 'result_mismatch')
     except UnsupportedSyntaxError as exc:
         return status("UNSUPPORTED", str(exc), "unsupported_syntax")
     except InvalidTestError as exc:
