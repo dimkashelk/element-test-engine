@@ -527,7 +527,9 @@ def run_generated(root, model, check, temporary, *, plan_sink=None, integration_
         coverage = {'branchCoverage': summarize(records, trace)} if plain['branches'] else {}
         return {'status': 'EXECUTED', 'actual': {'cases': cases}, 'generative': evidence, **coverage}
     except (InvalidTestError, InputError, ValueError, TypeError, KeyError) as exc:
-        from .yaml_io import UnsupportedSyntaxError
+        from .yaml_io import RequiredBehaviorMismatch, UnsupportedSyntaxError
+        if isinstance(exc, RequiredBehaviorMismatch):
+            return {'status': 'FAIL', 'reasonCode': 'result_mismatch', 'message': str(exc)}
         if isinstance(exc, UnsupportedSyntaxError):
             return {'status': 'UNSUPPORTED', 'reasonCode': 'unsupported_syntax', 'message': str(exc)}
         return {'status': 'UNSUPPORTED', 'reasonCode': 'invalid_test', 'message': str(exc)}

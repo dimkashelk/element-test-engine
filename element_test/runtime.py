@@ -17,7 +17,7 @@ from .indexer import (IDENT, call_code, lex, method_binding_visible,
 from .resolution import (combined_library_symbols, import_specs, method_visible,
                          qualified, resolve_call_modules, resolve_symbols, visible_from)
 from .model import select_check_project
-from .generated_types import ProjectTypes
+from .generated_types import ProjectTypes, normalize_generic_type
 from .local_structures import scalar_structures
 from .platform_mocks import PlatformMocks
 from .yaml_io import InputError, InvalidTestError, RequiredBehaviorMismatch, UnsupportedSyntaxError
@@ -149,7 +149,7 @@ def _selected_method(source, name, *, allow_void=False, parsed=None):
     parameters = method.parameters(source)
     if any(":" not in p or "=" in p for p in parameters) or (method.return_span is None and not allow_void):
         raise InputError("Требуются явно типизированные параметры без значений по умолчанию и результат")
-    return method, [p.split(":", 1)[1].strip() for p in parameters]
+    return method, [normalize_generic_type(p.split(":", 1)[1]) for p in parameters]
 
 
 def extract_method(source, name, *, allow_void=False):

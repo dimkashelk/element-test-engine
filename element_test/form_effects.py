@@ -2,7 +2,7 @@
 from hashlib import sha256
 from types import SimpleNamespace
 import re
-from .yaml_io import InvalidTestError, UnsupportedSyntaxError
+from .yaml_io import InvalidTestError, RequiredBehaviorMismatch, UnsupportedSyntaxError
 from .indexer import parse_module, method_local_bindings, method_binding_visible
 from .generated_types import ProjectTypes
 from .resolution import qualified
@@ -90,6 +90,39 @@ def bind_close(plan, symbol, node, call, form):
         (ast.start, ast.end, 'ТестЗакрытьФорму()'))
     return CapabilityBinding('form-close', 'Закрыть', form['objectType'], 'form-session-lifecycle',
                              'Mark the current form closed without writing its object',
+                             path, symbol.start + ast.start, symbol.start + ast.end)
+
+
+def bind_refresh(plan, symbol, node, call, form):
+    from .execution_plan import CapabilityBinding
+    from .indexer import call_code
+    path = symbol.owner['sourceFile']
+    if call.receiver == 'Обновить' and any(re.search(r'\bконст\s+Обновить(?!\w)', call_code(d['source']))
+                                          for d in plan.declarations.get(path, ())):
+        return None
+    statement = next((part for part in node.expression_tree.walk()
+                      if part.kind == 'statement' and part.value is None and part.start == call.start), None)
+    ast = statement.children[0] if statement and len(statement.children) == 1 else None
+    if (not ast or ast.kind != 'call' or len(ast.children) != 1
+            or ast.children[0].kind != 'member' or ast.children[0].value != '.'):
+        raise UnsupportedSyntaxError('Команда Обновить требует самостоятельного вызова без аргументов')
+    if call.name == 'Представление':
+        flag, method = 'modelsRefreshPresentation', 'ТестПрочитатьПредставлениеОбновить'
+        detail = 'Discarded presentation of the built-in refresh command'
+    elif call.name == 'Выполнить':
+        methods = {m['name'] for m in symbol.owner['methods']}
+        if (form is not plan.form or 'formEffects' not in plan.check
+                or methods & {'ПриОбновлении', 'ПослеЧтения'}):
+            raise UnsupportedSyntaxError('Обновить.Выполнить() требует хранилище формы и стандартный цикл чтения')
+        flag, method = 'modelsRefresh', 'ТестОбновитьФорму'
+        detail = 'Reload the persisted form object through the test storage session'
+    else:
+        raise UnsupportedSyntaxError('Неподдержанная операция команды Обновить: ' + call.name)
+    if any(m['name'] == method for m in symbol.owner['methods']) or any(f['Имя'] == method for f in form['fields']):
+        raise UnsupportedSyntaxError('Конфликт технического метода команды Обновить')
+    form[flag] = True
+    plan.source_transforms.setdefault((path, node.name), []).append((ast.start, ast.end, method + '()'))
+    return CapabilityBinding('form-refresh', call.name, form['objectType'], 'form-session-refresh', detail,
                              path, symbol.start + ast.start, symbol.start + ast.end)
 
 
@@ -199,6 +232,16 @@ def generate_effects(plan,c):
             raise InvalidTestError('Новый объект формы уже есть в storage.initial')
         if not plan.check['lifecycle']['isNew'] and (len(same)!=1 or same[0]['value']!=value):
             raise InvalidTestError('Существующий context.Объект должен совпадать с storage.initial')
+        if plan.form.get('modelsRefresh'):
+            c.attach_method(plan.form['canonical'], f'''метод ТестОбновитьФорму()
+    знч Сохраненный = Объект.Ссылка.ЗагрузитьОбъект()
+    если Сохраненный == Неопределено
+        выбросить новый ИсключениеНеподдерживаемаяОперация("Обновить требует сохранённый объект формы")
+    ;
+    Объект = Сохраненный как {obj}
+    Объект.ТестСостояниеНовизны = Ложь
+;
+''', [obj])
         if plan.check['formEffects'].get('write'):
             object_modules=[m for m in plan.model['modules'] if m['namespace']==element['namespace'] and m['name']==element['name']+'.Объект']
             if any(any(n['name']=='Записать' for n in m['methods']) for m in object_modules):
@@ -275,8 +318,13 @@ def generate_effects(plan,c):
             body+='    '+target_name+'.'+lifecycle['method']+'()\n'
             observation = form_observation(plan,form=form,paths=lifecycle['observe'],variable=target_name)
             if lifecycle.get('bindings'):
-                from .declarative_bindings import opening_observation
-                code,bindings = opening_observation(plan,form,lifecycle['bindings'],target_name)
+                from .declarative_bindings import DeclarationMismatch, opening_observation
+                try:
+                    code, bindings = opening_observation(plan, form, lifecycle['bindings'], target_name)
+                except DeclarationMismatch as exc:
+                    if plan.check.get('_requiredTarget'):
+                        raise RequiredBehaviorMismatch(str(exc)) from exc
+                    raise
                 body += code
                 observation = observation[:-1]+', "bindings": '+bindings+'}'
             body+='    ТестЗапросыФорм.Дополнить('+observation+')\n'

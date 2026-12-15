@@ -184,19 +184,36 @@ class ExecutionPlan:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n"
 
 
-def validate_arity(check, args, method, types, *, sequence=False):
-    if isinstance(args, list) and len(args) == len(types):
-        return
-    if not check.get('_requiredTarget') or not isinstance(args, list):
+def validate_arguments(check, args, method, types, *, sequence=False):
+    if not isinstance(args, list) or len(args) != len(types) and not check.get('_requiredTarget'):
         context = ' sequence' if sequence else ''
         raise InvalidTestError(f'Количество аргументов{context} не совпадает с сигнатурой')
+    if not check.get('_requiredTarget'):
+        return
+    problem = None
+    if len(args) != len(types):
+        problem = f'Ожидаемая сигнатура предполагает другое число параметров ({len(args)}).'
+    else:
+        scalar_types = {'Строка': (str,), 'Булево': (bool,), 'Число': (int, float)}
+        references = ({'contextPath'}, {'actionArg'}, {'actionResult'})
+        for index, (value, typ) in enumerate(zip(args, types), 1):
+            base = typ.removesuffix('?')
+            if base not in scalar_types or value is None and typ.endswith('?'):
+                continue
+            if isinstance(value, dict) and set(value) in references:
+                continue
+            if base == 'Число' and isinstance(value, dict) and set(value) == {'decimal'}:
+                continue
+            if type(value) not in scalar_types[base]:
+                problem = f'Аргумент {index} из критерия несовместим с параметром типа «{typ}».'
+                break
+    if problem is None:
+        return
     declaration = parse_module(method)[0][0]
-    parameters = ', '.join(declaration.parameters(method))
+    parameters = ', '.join(p.strip() for p in declaration.parameters(method))
     result = declaration.return_type(method)
     signature = f'{declaration.name}({parameters})' + (f': {result}' if result else '')
-    raise RequiredBehaviorMismatch(f'Ожидаемая сигнатура «{declaration.name}» '
-                                   f'предполагает другое число параметров ({len(args)}). '
-                                   f'В проекте объявлено «{signature}».')
+    raise RequiredBehaviorMismatch(f'{problem} В проекте объявлено «{signature}».')
 
 
 def plan_execution(root, source_model, check):
@@ -264,7 +281,7 @@ def plan_execution(root, source_model, check):
                 raise UnsupportedSyntaxError('Эффект формы ' + form_call.name + ' вне контракта №34')
     if "context" not in check and re.search(r"\bэтот\b", call_code(method)):
         raise InvalidTestError("Для объектного метода требуется context с начальными полями")
-    validate_arity(check, check.get('args', []), method, types)
+    validate_arguments(check, check.get('args', []), method, types)
     runtime_model = combined_library_symbols(root, selected, source_model)
     reachable, aliases, rewrites, dependencies = project_method_closure(root, runtime_model, module, target["method"])
     sequence = check.get('sequence')
@@ -281,7 +298,7 @@ def plan_execution(root, source_model, check):
             if not isinstance(step, dict) or set(step) != {'method', 'args'} or not isinstance(step['args'], list):
                 raise InvalidTestError('sequence вызов требует method и args')
             step_method, step_types = extract_method(original, step['method'], allow_void=True)
-            validate_arity(check, step['args'], step_method, step_types, sequence=True)
+            validate_arguments(check, step['args'], step_method, step_types, sequence=True)
             more, step_aliases, step_rewrites, step_deps = project_method_closure(root, runtime_model, module, step['method'])
             aliases.update(step_aliases)
             rewrites.update(step_rewrites)

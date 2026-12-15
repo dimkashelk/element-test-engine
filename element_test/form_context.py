@@ -1,6 +1,7 @@
 """Declaration-driven object-form state. No UI rendering or business evaluation."""
 from hashlib import sha256
 import re
+from .generated_types import normalize_generic_type
 from .indexer import IDENT, parse_module, method_local_bindings, method_binding_visible
 from .yaml_io import InvalidTestError, RequiredBehaviorMismatch, UnsupportedSyntaxError
 
@@ -122,9 +123,41 @@ def rooted_path(path, bindings, offset, fields):
 
 
 def passive_argument_names(source, node):
-    return {p.partition(':')[0].strip() for p in node.parameters(source)
-            if p.partition(':')[2].strip() in {'ОбычнаяКоманда', 'Кнопка', 'СобытиеПриНажатии'}
-            or re.fullmatch(r'КомандаСПараметром<.+>', p.partition(':')[2].strip())}
+    arguments = [p.partition(':') for p in node.parameters(source)]
+    return {name.strip() for name, _, typ in arguments
+            if typ.strip() in {'ОбычнаяКоманда', 'Кнопка', 'СобытиеПриНажатии'}
+            or re.fullmatch(r'КомандаСПараметром<.+>', normalize_generic_type(typ))}
+
+
+def bind_marked_rows(plan, symbol, node, call, form, component_name):
+    from .execution_plan import CapabilityBinding
+    ast = next(n for n in node.expression_tree.walk() if n.kind == 'call' and n.start == call.start)
+    call_names = {step.get('method') for step in plan.sequence} if plan.sequence else {plan.entry.identity.declaration}
+    if (form is not plan.form or form.get('extended') or len(ast.children) != 1 or node.name not in call_names
+            or ast.children[0].kind != 'member' or ast.children[0].value != '.'):
+        raise UnsupportedSyntaxError('ПолучитьОтмеченныеСтроки() требует прямого вызова обработчика с массивом строк')
+    components = form['components']
+    table = components.get(component_name)
+    table_type = table['type'] if table else None
+    match = (re.fullmatch(r'Таблица<ИсточникДанныхМассив<(.+)>>', normalize_generic_type(table_type))
+             if isinstance(table_type, str) else None)
+    if not match or table['declaration'].get('ИспользоватьОтметкиСтрок') is not True:
+        raise UnsupportedSyntaxError('ПолучитьОтмеченныеСтроки() требует таблицу массива с включёнными отметками')
+    array = 'Массив<' + match[1] + '>'
+    command_type = 'КомандаСПараметром<' + array + '>'
+    declared = [(item['name'], command.get('Тип')) for item in components.values()
+                for _, command in tree_values(item['declaration'].get('КомандыНадОтмеченнымиСтроками'))
+                if command.get('Обработчик') == node.name]
+    if (len(declared) != 1 or declared[0][0] != component_name or not isinstance(declared[0][1], str)
+            or normalize_generic_type(declared[0][1]) != command_type or symbol.parameter_types != [command_type, array]):
+        raise UnsupportedSyntaxError('Для ПолучитьОтмеченныеСтроки() не доказана связь таблицы с аргументом команды')
+    state = 'ТестОтмеченныеСтроки' + sha256(component_name.encode()).hexdigest()[:12]
+    form.setdefault('markedRows', {})[node.name] = {'field': state, 'type': array, 'component': component_name}
+    path = symbol.owner['sourceFile']
+    plan.source_transforms.setdefault((path, node.name), []).append((ast.start, ast.end, f'{state}Получить()'))
+    return CapabilityBinding('form-selection', call.name, component_name, 'marked-command-argument',
+                             'Selected rows supplied by the declared command argument',
+                             path, symbol.start + ast.start, symbol.start + ast.end)
 
 
 def bind_form_call(plan, symbol, node, call):
@@ -142,6 +175,12 @@ def bind_form_call(plan, symbol, node, call):
         raise UnsupportedSyntaxError('API пассивного аргумента команды недоступен: ' + call.receiver + '.' + call.name)
     if call.receiver in {None, 'этот'} and any(s.identity.declaration == call.name and s.owner['sourceFile'] == symbol.owner['sourceFile'] for s in plan.symbols):
         return None
+    if path and len(path) == 2 and path[0] == 'Компоненты' and call.name == 'ПолучитьОтмеченныеСтроки':
+        return bind_marked_rows(plan, symbol, node, call, form, path[1])
+    if (call.receiver in {'Обновить', 'этот.Обновить'} and 'Обновить' not in fields and form['objectType']
+            and (call.receiver == 'этот.Обновить' or not method_binding_visible(bindings, 'Обновить', call.receiver_start))):
+        from .form_effects import bind_refresh
+        return bind_refresh(plan, symbol, node, call, form)
     if (call.name == 'Выполнить' and call.receiver in {'Закрыть', 'этот.Закрыть'}
             and 'Закрыть' not in fields and form['objectType']
             and (call.receiver == 'этот.Закрыть' or not method_binding_visible(bindings, 'Закрыть', call.receiver_start))):
@@ -249,51 +288,81 @@ def generate_form_types(plan, c, *, form=None):
         fields.append({'Имя': 'ТестФормаЗакрыта', 'Тип': 'Булево'})
     add_structure(c, form_type, fields)
     form['canonical'] = form_type
-    if form is plan.form:
-        c.literal(plan.check['context'], form_type)  # Validate before writing artifacts.
+    if form.get('modelsRefreshPresentation'):
+        # A statement discards the presentation of this built-in command.
+        c.attach_method(form_type, 'метод ТестПрочитатьПредставлениеОбновить()\n;\n', [])
+    source_path = form['identity']['sourceFile'].removesuffix('.yaml') + '.xbsl'
+    method_names = {m['name'] for module in plan.model['modules'] if module['sourceFile'] == source_path
+                    for m in module['methods']}
+    selections = {item['field']: item['type'] for item in form.get('markedRows', {}).values()}
+    for field, raw_type in selections.items():
+        if any(f['Имя'] == field for f in fields) or field + 'Получить' in method_names:
+            raise UnsupportedSyntaxError('Конфликт технического поля отмеченных строк')
+        c.require(raw_type)
+        typ = c.sbsl_type(raw_type)
+        c.definitions[form_type] = c.definitions[form_type].rsplit(';', 1)[0] + f'    пер {field}: {typ}?\n;\n'
+        c.attach_method(form_type, f'''метод {field}Получить(): {typ}
+    если {field} == Неопределено
+        выбросить новый ИсключениеНеподдерживаемаяОперация("Тест не задал отмеченные строки таблицы")
+    ;
+    возврат новый {typ}({field} как {typ})
+;
+''', [typ])
+    is_entry_form = form is plan.form
+    identity = form['identity']
+    owner = '::'.join(filter(None, (identity['namespace'], identity['name'])))
+    observe = (plan.check.get('observe') if is_entry_form else
+               plan.check['formEffects']['lifecycle'].get(owner, {}).get('observe'))
+    required = plan.check.get('_requiredTarget')
+    field_names = {field['Имя'] for field in c.fields[form_type]}
+    if observe is not None:
+        if not isinstance(observe, list) or not observe or any(not isinstance(p, str) for p in observe) or len(set(observe)) != len(observe):
+            raise InvalidTestError('observe формы требует непустой список уникальных путей')
+        for path in observe:
+            parts = path.split('.')
+            if required:
+                if parts[0] not in field_names:
+                    raise RequiredBehaviorMismatch(f'Не найдено свойство формы «{parts[0]}» в «{owner}».')
+                if len(parts) > 1 and parts[0] == 'Компоненты' and parts[1] not in form['components']:
+                    raise RequiredBehaviorMismatch(f'В форме «{owner}» отсутствует обязательный компонент «{parts[1]}».')
+            validate_path(c, form_type, parts, teacher=True)
+    if is_entry_form:
+        context = plan.check['context']
+        missing_fields = context.keys() - field_names if required else set()
+        if missing_fields:
+            fields_text = ', '.join(sorted(missing_fields))
+            raise RequiredBehaviorMismatch(f'В форме «{owner}» отсутствуют свойства, требуемые критерием: {fields_text}.')
+        c.literal(context, form_type)  # Validate before writing artifacts.
     for symbol in plan.symbols:
         if symbol.owner['sourceFile'] != form['identity']['sourceFile'].removesuffix('.yaml') + '.xbsl':
             continue
         node = parse_module(symbol.source)[0][0]
         bindings = method_local_bindings(symbol.source, node)
-        roots = {f['Имя'] for f in c.fields[form_type]}
         command_names = passive_argument_names(symbol.source, node)
+        adapted_calls = {(b.start - symbol.start, b.end - symbol.start) for b in plan.bindings
+                         if b.source_file == symbol.identity.source_file and symbol.start <= b.start < symbol.end
+                         and b.category in {'form-close', 'form-refresh', 'form-selection'}}
         def visit(n, parent=None):
             if n.kind == 'assignment':
-                bound = rooted_path(member_path(n.children[0]), bindings, n.children[0].start, roots)
+                bound = rooted_path(member_path(n.children[0]), bindings, n.children[0].start, field_names)
                 if bound == ['Объект']:
                     raise UnsupportedSyntaxError('Смена объекта формы требует отдельный контракт жизненного цикла')
             path = member_path(n)
             if path and not (parent and parent.kind == 'member'):
                 if path[0] in command_names and len(path)>1:
                     raise UnsupportedSyntaxError('API пассивного аргумента команды недоступен')
-                bound = rooted_path(path, bindings, n.start, roots)
+                bound = rooted_path(path, bindings, n.start, field_names)
                 if bound is not None:
                     # A call method is validated in bind_form_call/registry, not a field.
                     if parent and parent.kind == 'call' and parent.children[0] is n:
-                        if form.get('modelsClose') and bound == ['Закрыть', 'Выполнить']:
+                        if (parent.start, parent.end) in adapted_calls:
                             return
                         bound = bound[:-1]
                     validate_path(c, form_type, bound)
             for child in n.children:
                 visit(child, n)
         visit(node.expression_tree)
-    observe = plan.check.get('observe') if form is plan.form else plan.check['formEffects']['lifecycle'].get('::'.join(filter(None,(form['identity']['namespace'],form['identity']['name']))),{}).get('observe')
-    if observe is not None:
-        if not isinstance(observe,list) or not observe or any(not isinstance(p,str) for p in observe) or len(set(observe))!=len(observe):
-            raise InvalidTestError('observe формы требует непустой список уникальных путей')
-        for path in observe:
-            parts = path.split('.')
-            if form is plan.form and plan.check.get('_requiredTarget'):
-                if parts[0] not in {f['Имя'] for f in c.fields[form_type]}:
-                    raise RequiredBehaviorMismatch(f'Не найдено свойство формы «{parts[0]}», требуемое критерием.')
-                if len(parts) > 1 and parts[0] == 'Компоненты' and parts[1] not in form['components']:
-                    method = plan.entry.identity.declaration
-                    raise RequiredBehaviorMismatch(f'Не найдена функция «{method}», удовлетворяющая критерию. '
-                                                   f'В форме отсутствует компонент «{parts[1]}», '
-                                                   f'в котором проверяется результат.')
-            validate_path(c, form_type, parts, teacher=True)
-    if form is not plan.form:
+    if not is_entry_form:
         return
     form['argumentBindings'] = []
     calls = plan.sequence or [{'method': plan.entry.identity.declaration, 'args': plan.check.get('args', [])}]

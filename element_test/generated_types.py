@@ -11,6 +11,10 @@ COLLECTIONS = {"Массив", "ЧитаемыйМассив", "Обходимо
 GENERICS = COLLECTIONS | {"Соответствие", "ЧитаемоеСоответствие", "КлючИЗначение"}
 
 
+def normalize_generic_type(type_name):
+    return re.sub(r'\s*([<>])\s*', r'\1', type_name.strip())
+
+
 def union_members(type_name):
     depth, start, parts = 0, 0, []
     for i, char in enumerate(type_name):
@@ -77,8 +81,9 @@ class ProjectTypes:
         """Resolve explicit project namespaces before shortening SBSL names."""
         if not isinstance(type_name, str):
             raise InputError("Имя типа должно быть строкой")
-        if type_name.strip() in self.platform_type_aliases:
-            return self.platform_type_aliases[type_name.strip()]
+        type_name = normalize_generic_type(type_name)
+        if type_name in self.platform_type_aliases:
+            return self.platform_type_aliases[type_name]
         from .query_results import result_type
         type_name = re.sub(r'(?<![\w:])(?:Стд::БазаДанных::)?РезультатЗапроса<([^<>]+)>',
             lambda m: result_type(self.canonical_type(m[1]), self), type_name)
@@ -158,6 +163,7 @@ class ProjectTypes:
     def require(self, type_name, namespace=None):
         if not isinstance(type_name, str):
             raise InputError('Имя типа должно быть строкой')
+        type_name = normalize_generic_type(type_name)
         produced = getattr(self, 'produced_types', {}).get((self.current_source, type_name))
         if produced:
             return

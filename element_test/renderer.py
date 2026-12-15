@@ -307,10 +307,17 @@ def render_plan(plan, sandbox):
     def drive(name, parameter_types, values, result_type, index=''):
         prepared = [argument(v, t, index if plan.sequence else None) for v, t in zip(values, parameter_types)]
         argument_setup = ''
-        if check.get('snapshotArgs', False):
+        selections = plan.form.get('markedRows', {})
+        selection = selections.get(name)
+        if check.get('snapshotArgs', False) or selection:
             variables = ['ТестАргумент' + index + '_' + str(i) for i in range(len(prepared))]
             argument_setup = ''.join('    знч ' + n + ': ' + contracts.sbsl_type(t) + ' = ' + v + '\n' for n, v, t in zip(variables, prepared, parameter_types))
             prepared = variables
+        for field in sorted({item['field'] for item in selections.values()}):
+            argument_setup += f'    Контекст.{field} = Неопределено\n'
+        if selection:
+            array_type = contracts.sbsl_type(selection['type'])
+            argument_setup += f'    Контекст.{selection["field"]} = новый {array_type}({prepared[1]})\n'
         arguments = ', '.join(prepared)
         expression = ('Контекст.' if is_object else '') + name + '(' + arguments + ')'
         result = 'Результат' + index

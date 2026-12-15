@@ -112,8 +112,13 @@ class ProgrammingContractTest(unittest.TestCase):
         messages = {
             'P02.toggle.Сделка.0': 'Неверное поведение',
             'P05.company': 'Ожидаемая сигнатура',
-            'P08.people.empty': 'Не найдена функция',
+            'P05.day.Понедельник.1': 'Аргумент 1 из критерия несовместим с параметром типа «Булево»',
+            'P08.people.empty': 'отсутствует обязательный компонент',
             'P09.target.empty': 'Не найдено свойство формы',
+            'P09.target.ordinary': 'Не найдено свойство формы',
+            'P11.shipment.empty': 'Не найдено свойство формы',
+            'P11.shipment.subset': 'Не найдено свойство формы',
+            'P11.shipment.binding': 'Обязательный компонент отсутствует',
         }
         with TemporaryDirectory() as directory:
             work = Path(directory)
@@ -127,7 +132,9 @@ class ProgrammingContractTest(unittest.TestCase):
                 'Товары/ОтгрузкаФормаОбъекта.yaml': [('ТекстИтоговЧасти', 'НовоеСвойство')],
                 'Администрирование/ФормаПриветствие.xbsl': [
                     ('метод СформироватьТекстОрганизации(Данные: Соответствие<Строка, Строка>)',
-                     'метод СформироватьТекстОрганизации()')],
+                     'метод СформироватьТекстОрганизации()'),
+                    ('метод ПолучитьТекстДня(ИмяДня: Строка, НастройкиДней: Соответствие<Строка, Булево>): Строка',
+                     'метод ПолучитьТекстДня(РабочийДень: Булево, ИмяДня: Строка)')],
             }
             for file, changes in replacements.items():
                 path = root / file
@@ -136,16 +143,34 @@ class ProgrammingContractTest(unittest.TestCase):
                     self.assertIn(before, source)
                     source = source.replace(before, after)
                 path.write_text(source)
-            checks = [check for check in CHECK.cases() if check['id'] in messages]
-            self.assertEqual(len(messages), len(checks))
+            cases = {case['id']: case for case in CHECK.cases()}
+            ordinary = deepcopy(cases['P09.target.empty'])
+            ordinary.update(id='P09.target.ordinary', lifecycle={'isNew': False},
+                            context={'СозданныйНаЧасти': False, 'ТекстИтоговЧасти': ''})
+            cases[ordinary['id']] = ordinary
+            owner = 'Товары::ОтгрузкаФормаОбъекта'
+            for case in ('empty', 'subset', 'binding'):
+                opening = deepcopy(cases['P09.open.' + ('subset' if case == 'subset' else 'empty')])
+                opening['id'] = 'P11.shipment.' + case
+                lifecycle = {'method': 'ПослеСоздания', 'isNew': True,
+                             'observe': ['НовоеСвойство' if case == 'binding' else 'ТекстИтоговЧасти']}
+                if case == 'binding':
+                    lifecycle['bindings'] = [{
+                        'id': 'summary', 'selector': {'declaration': {'Тип': 'Надпись', 'Значение': '=ТекстИтоговЧасти'}},
+                        'property': 'Значение', 'outputType': 'Строка',
+                    }]
+                opening['formEffects']['lifecycle'] = {owner: lifecycle}
+                cases[opening['id']] = opening
+            checks = [cases[ident] for ident in messages]
             assignment = work / 'assignment.yaml'
             assignment.write_text(yaml.safe_dump({'name': 'Контракты сценариев', 'checks': checks,
                                                   'executionOptions': {'missingMethodFails': True}}, allow_unicode=True))
             with patch('element_test.runtime.shutil.which', return_value='docker'):
                 result, _ = run_test(root, assignment, work / 'report')
-            self.assertEqual((0, 4, 0), (result['score'], result['maxScore'], result['unavailablePoints']))
+            self.assertEqual((0, len(checks), 0), (result['score'], result['maxScore'], result['unavailablePoints']))
             for check in result['checks']:
                 self.assertEqual('FAIL', check['status'], check)
+                self.assertEqual('result_mismatch', check['reasonCode'])
                 self.assertIn(messages[check['id']], check['message'])
 
     def test_overload_adapter_changes_only_identifiers_and_keeps_original(self):
@@ -188,6 +213,44 @@ def rename_reference(root):
 
 @unittest.skipUnless(os.environ.get('ELEMENT_TEST_DOCKER_TESTS')=='1','Docker behavior verification is opt-in')
 class ProgrammingBehaviorTest(unittest.TestCase):
+    def test_form_refresh_and_marked_command_use_session_data(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            root = work / 'source'
+            shutil.copytree(REFERENCE, root)
+            path = root / 'Продажи/ЗаказФормаОбъекта.xbsl'
+            source = path.read_text()
+            replacements = {
+                '    Записать()\n    ОбновитьПредставлениеАрхивирования()':
+                    '    Записать()\n    Объект.Архивный = не Объект.Архивный\n'
+                    '    этот.Обновить.Выполнить()\n    Обновить.Представление()\n    ОбновитьПредставлениеАрхивирования()',
+                '    знч Итоги = РассчитатьИтоги(Параметр)':
+                    '    Параметр.Очистить()\n    знч Итоги = РассчитатьИтоги(этот.Компоненты.Товары.ПолучитьОтмеченныеСтроки())',
+            }
+            for old, new in replacements.items():
+                self.assertIn(old, source)
+                source = source.replace(old, new, 1)
+            path.write_text(source)
+            cases = {case['id']: case for case in CHECK.cases()}
+            selected = deepcopy(cases['P08.command.duplicates'])
+            empty = cases['P08.command.empty']
+            selected['sequence'] = [{'method': case['target']['method'], 'args': case['args']}
+                                    for case in (selected, empty)]
+            selected['expected'] = {'actions': [selected['expected'], empty['expected']]}
+            result = grade(root, [cases['P04.archive.Заказ.0'], selected], work)
+            self.assertEqual(['PASS', 'PASS'], [c['status'] for c in result['checks']], result)
+
+    def test_spaced_generic_signatures_execute(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            root = work / 'source'
+            shutil.copytree(REFERENCE, root)
+            path = root / 'Администрирование/ФормаПриветствие.xbsl'
+            path.write_text(path.read_text().replace('Соответствие<Строка, Строка>', 'Соответствие <Строка, Строка>'))
+            checks = [case for case in CHECK.cases() if case['id'] in {'P05.company', 'L14.greeting.000000'}]
+            result = grade(root, checks, work)
+            self.assertEqual(['PASS', 'PASS'], [c['status'] for c in result['checks']], result)
+
     def test_renamed_implementation_executes_without_source_rewriting(self):
         with TemporaryDirectory() as directory:
             root=Path(directory)/'source';shutil.copytree(REFERENCE,root);rename_reference(root)
